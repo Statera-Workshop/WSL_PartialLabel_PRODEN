@@ -1,0 +1,17 @@
+{
+ "name": "wslb_proden",
+ "group": "WSL_B",
+ "stage": "S-train",
+ "verdict": "pass",
+ "reason": "converged, above the classifier-consistent loss",
+ "metric": "test top-1 (36 classes)",
+ "value": 0.9115,
+ "chance": 0.9088,
+ "first10_loss": 2.64627,
+ "last10_loss": 0.11839,
+ "gpu_h": 0.02,
+ "gpu": "0",
+ "seed": 777,
+ "date": "2026-12-26 06:54",
+ "notes": "PRODEN (Lv et al. 2020): progressive identification, weights = normalised predicted probabilities restricted to the candidate set, updated every step, loss -sum w log p; mean candidate set size 2.92, 4000 steps; seed 777"
+}
