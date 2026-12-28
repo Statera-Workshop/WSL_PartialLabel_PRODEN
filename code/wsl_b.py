@@ -156,6 +156,9 @@ def main():
                 if teacher is not None:
                     from sslkit import ema
                     ema(teacher, net, 0.999)
+                    with torch.no_grad():                       # BN statistics follow the student (fix 12-28)
+                        for bt, bs_ in zip(teacher.buffers(), net.buffers()):
+                            bt.copy_(bs_)
                 log(step, loss)
                 if run.out_of_time():
                     break
