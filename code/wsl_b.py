@@ -31,6 +31,14 @@ NOTES = {
     "sce": "Symmetric Cross Entropy (Wang et al. 2019): 0.1 CE + 1.0 reverse CE (log 0 clipped to -4)",
     "forward": "Forward loss correction (Patrini et al. 2017): T estimated from the cross-entropy reference network "
                "(per class the crop at the 97th percentile of p_i, T_i = p(x*)), then CE on log(softmax(z) T)",
+    "pencil": "PENCIL (Yi & Wu 2019): learnable label distributions (init 10 x noisy one-hot); 30 % plain CE, then "
+              "KL(f || softmax(y~)) + 0.1 CE(softmax(y~), noisy) + 0.4 entropy(f), y~ updated by SGD on the per-sample "
+              "loss (lambda 10), last 10 % fine-tuning on argmax y~",
+    "mentornet": "MentorNet-PD (Jiang et al. 2018), predefined curriculum: sample weight 1 if its loss is below the "
+                 "EMA (0.9) of the batch 60th-percentile loss, else 0; 10 % burn-in with all samples",
+    "self": "SELF (Nguyen et al. 2020): mean teacher (0.999) with consistency (MSE, weight 1); every 500 steps the "
+            "training set is filtered to samples whose temporal ensemble (alpha 0.6) of teacher predictions agrees "
+            "with the noisy label; CE only on the kept samples, consistency on all",
     "upu": "uPU (du Plessis et al. 2015): unbiased PU risk with sigmoid loss, no non-negative correction",
     "elkan_noto": "Elkan & Noto (2008): classifier g labelled-vs-unlabelled (BCE), c = mean g on 10 % held-out "
                   "labelled positives, positive if g(x) / c > 0.5",
@@ -39,7 +47,7 @@ NOTES = {
     "cavl": "CAVL (Zhang et al. 2022): class activation value |z_j - 1| z_j over the candidates picks the label "
             "(after 5 % warm-up with uniform candidate weights), cross entropy on it",
 }
-NOISY = ("coteaching_plus", "jocor", "gce", "sce", "forward")
+NOISY = ("coteaching_plus", "jocor", "gce", "sce", "forward", "pencil", "mentornet", "self")
 
 
 def main():
@@ -99,7 +107,62 @@ def main():
             T = T / T.sum(1, keepdim=True)
             notes += f"; mean diag(T) {float(T.diag().mean()):.3f}"
         del ref_net
-        if m in ("coteaching_plus", "jocor"):
+        if m in ("pencil", "mentornet", "self"):
+            import copy
+            net, opt = new()
+            ytil = (F.one_hot(yn, 36).float() * 10.0).requires_grad_(False)
+            thr, keep = None, torch.ones(len(xtr), dtype=torch.bool, device=dev)
+            teacher = copy.deepcopy(net) if m == "self" else None
+            ens = torch.zeros(len(xtr), 36, device=dev)
+            for step in range(a.steps):
+                i = batch_idx(rng, len(xtr), a.bs, dev)
+                z = net(weak_img(xtr[i]))[0]
+                if m == "pencil":
+                    if step < 0.3 * a.steps:
+                        loss = F.cross_entropy(z, yn[i])
+                    elif step < 0.9 * a.steps:
+                        yt = ytil[i].clone().requires_grad_(True)
+                        pf = F.softmax(z, 1)
+                        loss = (pf * (F.log_softmax(z, 1) - F.log_softmax(yt, 1))).sum(1).mean() + \
+                            0.1 * F.nll_loss(F.log_softmax(yt, 1), yn[i]) + \
+                            0.4 * -(pf * F.log_softmax(z, 1)).sum(1).mean()
+                        g_y = torch.autograd.grad(loss, yt, retain_graph=True)[0]
+                        with torch.no_grad():
+                            ytil[i] = ytil[i] - 10.0 * g_y * len(i)
+                    else:
+                        loss = F.cross_entropy(z, ytil[i].argmax(1))
+                elif m == "mentornet":
+                    li = F.cross_entropy(z, yn[i], reduction="none")
+                    q = torch.quantile(li.detach(), 0.6)
+                    thr = q if thr is None else 0.9 * thr + 0.1 * q
+                    v = torch.ones_like(li) if step < 0.1 * a.steps else (li.detach() < thr).float()
+                    loss = (li * v).sum() / v.sum().clamp_min(1)
+                else:                                                                 # self
+                    if step % 500 == 0 and step > 0:
+                        teacher.eval()
+                        with torch.no_grad():
+                            pt = torch.cat([F.softmax(teacher(xtr[k:k + 1024])[0], 1) for k in range(0, len(xtr), 1024)])
+                        teacher.train()
+                        ens = 0.6 * ens + 0.4 * pt
+                        keep = ens.argmax(1) == yn
+                    kk = keep[i].float()
+                    with torch.no_grad():
+                        pt_b = F.softmax(teacher(weak_img(xtr[i]))[0], 1)
+                    ce = (F.cross_entropy(z, yn[i], reduction="none") * kk).sum() / kk.sum().clamp_min(1)
+                    loss = ce + F.mse_loss(F.softmax(z, 1), pt_b) * 36
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                if teacher is not None:
+                    from sslkit import ema
+                    ema(teacher, net, 0.999)
+                log(step, loss)
+                if run.out_of_time():
+                    break
+            if m == "self":
+                net = teacher
+                notes += f"; kept {float(keep.float().mean()):.3f} of the training crops at the end"
+        elif m in ("coteaching_plus", "jocor"):
             (n1, o1), (n2, o2) = new(), new()
             for step in range(a.steps):
                 fr = 0.4 * min(1.0, step / (0.1 * a.steps))
