@@ -38,7 +38,9 @@ NOTES = {
                  "EMA (0.9) of the batch 60th-percentile loss, else 0; 10 % burn-in with all samples",
     "self": "SELF (Nguyen et al. 2020): mean teacher (0.999) with consistency (MSE, weight 1); every 500 steps the "
             "training set is filtered to samples whose temporal ensemble (alpha 0.6) of teacher predictions agrees "
-            "with the noisy label; CE only on the kept samples, consistency on all",
+            "with the noisy label; CE only on the kept samples, consistency on all. Filtering starts after a "
+            "warm-up of 20 % of the steps on the full noisy set (fix2; without it the half-trained teacher "
+            "collapsed the kept set to one class)",
     "upu": "uPU (du Plessis et al. 2015): unbiased PU risk with sigmoid loss, no non-negative correction",
     "elkan_noto": "Elkan & Noto (2008): classifier g labelled-vs-unlabelled (BCE), c = mean g on 10 % held-out "
                   "labelled positives, positive if g(x) / c > 0.5",
@@ -138,7 +140,8 @@ def main():
                     v = torch.ones_like(li) if step < 0.1 * a.steps else (li.detach() < thr).float()
                     loss = (li * v).sum() / v.sum().clamp_min(1)
                 else:                                                                 # self
-                    if step % 500 == 0 and step > 0:
+                    warm = step < 0.2 * a.steps                 # fix2 (12-29): no filtering during warm-up
+                    if step % 500 == 0 and not warm:
                         teacher.eval()
                         with torch.no_grad():
                             pt = torch.cat([F.softmax(teacher(xtr[k:k + 1024])[0], 1) for k in range(0, len(xtr), 1024)])
@@ -156,9 +159,6 @@ def main():
                 if teacher is not None:
                     from sslkit import ema
                     ema(teacher, net, 0.999)
-                    with torch.no_grad():                       # BN statistics follow the student (fix 12-28)
-                        for bt, bs_ in zip(teacher.buffers(), net.buffers()):
-                            bt.copy_(bs_)
                 log(step, loss)
                 if run.out_of_time():
                     break
